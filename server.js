@@ -4,6 +4,8 @@
  * Запуск:  node server.js        (порт 8787, переменные: PORT, HOST, KRYLO_DATA)
  */
 'use strict';
+
+async function main() {
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), os = require('os');
 
 const VERSION = '0.3';
@@ -19,25 +21,140 @@ const LIMITS = { img: 8e6, voice: 4e6, avatar: 2e6, video: 30e6, file: 25e6 };
 
 /* ---------------- база ---------------- */
 let db = { v: 1, users: {}, names: {}, chats: {}, msgs: {}, files: {}, cfg: {}, next: 1 };
-try { db = { ...db, ...JSON.parse(fs.readFileSync(DBFILE, 'utf8')) }; } catch (e) { if (e.code !== 'ENOENT') console.error('db.json не прочитан:', e.message); }
+const pool = process.env.DATABASE_URL
+  ? new (require('pg').Pool)({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+      max: 5,
+      connectionTimeoutMillis: 10000
+    })
+  : null;
+
+async function loadDatabase() {
+  if (!pool) {
+    try {
+      db = { ...db, ...JSON.parse(fs.readFileSync(DBFILE, 'utf8')) };
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+    }
+    return;
+  }
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS krylo_state (
+      id smallint PRIMARY KEY CHECK (id = 1),
+      data jsonb NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )
+  `);
+
+  const result = await pool.query(
+    'SELECT data FROM krylo_state WHERE id = 1'
+  );
+
+  if (result.rows.length) {
+    db = { ...db, ...result.rows[0].data };
+    console.log('База загружена из Neon PostgreSQL.');
+  } else {
+    try {
+      db = { ...db, ...JSON.parse(fs.readFileSync(DBFILE, 'utf8')) };
+      console.log('Локальная база найдена. Переносим её в Neon.');
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      console.log('Neon пуст. Будет создана новая база.');
+    }
+
+    await pool.query(
+      `INSERT INTO krylo_state (id, data)
+       VALUES (1, $1::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [JSON.stringify(db)]
+    );
+  }
+}
+
+await loadDatabase();
 db.cfg = {
   registration: true, maintenance: false, banner: '', botHello: '', botBio: 'Помощник Крыла', rules: [],
   welcome: 'Добро пожаловать в Крыло! Здесь приходят важные новости и ответы поддержки. Напиши мне, если что-то не работает.',
   termsVersion: 1, stun: process.env.KRYLO_STUN ?? 'stun:stun.l.google.com:19302', ...db.cfg
 };
-let writing = false, dirty = false, timer = 0;
-function save() { dirty = true; if (!timer) timer = setTimeout(flush, 500); }
-function flush() {
-  timer = 0; if (writing || !dirty) { if (dirty && !timer) timer = setTimeout(flush, 300); return; }
-  writing = true; dirty = false;
-  const tmp = DBFILE + '.tmp';
-  fs.writeFile(tmp, JSON.stringify(db), err => {
-    if (err) { writing = false; dirty = true; return console.error('Не удалось сохранить базу:', err.message); }
-    fs.rename(tmp, DBFILE, e => { writing = false; if (e) console.error(e.message); if (dirty) save(); });
+let writing = false, dirty = false, timer = 0, writePromise = null;
+
+function save() {
+  dirty = true;
+  if (!timer) timer = setTimeout(() => { flush(); }, 500);
+}
+
+async function flush() {
+  timer = 0;
+
+  if (writing) {
+    await writePromise;
+    if (dirty) return flush();
+    return;
+  }
+
+  if (!dirty) return;
+
+  writing = true;
+  dirty = false;
+
+  writePromise = (async () => {
+    const data = JSON.stringify(db);
+
+    if (pool) {
+      await pool.query(
+        `INSERT INTO krylo_state (id, data, updated_at)
+         VALUES (1, $1::jsonb, now())
+         ON CONFLICT (id) DO UPDATE
+         SET data = EXCLUDED.data, updated_at = now()`,
+        [data]
+      );
+    } else {
+      const tmp = DBFILE + '.tmp';
+      await fs.promises.writeFile(tmp, data);
+      await fs.promises.rename(tmp, DBFILE);
+    }
+  })();
+
+  try {
+    await writePromise;
+  } catch (e) {
+    dirty = true;
+    console.error('Не удалось сохранить базу:', e.message);
+  } finally {
+    writing = false;
+    writePromise = null;
+  }
+
+  if (dirty && !timer) {
+    timer = setTimeout(() => { flush(); }, 1000);
+  }
+}
+
+let shuttingDown = false;
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
+    if (timer) clearTimeout(timer);
+    timer = 0;
+
+    try {
+      if (writePromise) await writePromise;
+      if (dirty) await flush();
+      if (writePromise) await writePromise;
+    } catch (e) {
+      console.error('Ошибка сохранения при остановке:', e.message);
+    }
+
+    if (pool) await pool.end();
+    process.exit(0);
   });
 }
-function flushSync() { try { fs.writeFileSync(DBFILE, JSON.stringify(db)); } catch (e) { } }
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { flushSync(); process.exit(0); });
 
 /* ---------------- утилиты ---------------- */
 const now = () => Date.now();
@@ -697,3 +814,10 @@ setInterval(() => { for (const set of conns.values()) for (const p of set) { if 
     console.log('Данные лежат в: ' + DATA + '\n');
   });
 })();
+
+}
+
+main().catch(e => {
+  console.error('Ошибка запуска Крыла:', e);
+  process.exit(1);
+});
